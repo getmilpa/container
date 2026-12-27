@@ -22,7 +22,7 @@
     "php": ">=8.3",
     "milpa/core": ">=0.6.2 <1.0",
     "psr/container": "^2.0",
-    "symfony/dependency-injection": "^7.0"
+    "symfony/dependency-injection": "^7.0.3"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5",
