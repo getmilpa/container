@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/getmilpa/container/compare/v0.2.1...v0.2.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **deps:** raise symfony/dependency-injection floor to ^7.0.3 for PHP 8.4 parity ([106025f](https://github.com/getmilpa/container/commit/106025fa1c64b79eac72d04b3578090774ac6d55))
+
 ## [0.1.5](https://github.com/getmilpa/container/compare/v0.1.4...v0.1.5) (2026-08-01)
 
 
