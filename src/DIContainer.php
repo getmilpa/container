@@ -17,7 +17,10 @@ namespace Milpa\Container;
 
 use Psr\Container\ContainerInterface;
 use ReflectionClass;
+use ReflectionFunction;
 use ReflectionNamedType;
+use ReflectionParameter;
+use ReflectionUnionType;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Milpa\Exceptions\CircularDependencyException;
 use Milpa\Exceptions\ContainerResolutionException;
@@ -86,11 +89,22 @@ class DIContainer implements DIContainerInterface
 
     /**
      * What was registered under each id, and where from — the two facts a silent overwrite used to
-     * destroy. `['huella' => <descripción del servicio>, 'origen' => 'archivo:línea']`.
+     * destroy. `['huella' => <descripción del servicio>, 'origen' => 'archivo:línea', 'closure' => ?\WeakReference<\Closure>]`.
      *
-     * @var array<string, array{huella: string, origen: string}>
+     * @var array<string, array{huella: string, origen: string, closure?: \WeakReference<\Closure>}>
      */
     private array $registered = [];
+
+    /**
+     * Pending lazy singleton factory closures keyed by service id.
+     *
+     * Each entry is invoked at most once on first {@see get()}, verified against
+     * `$id`, cached as a singleton in the underlying container, and removed from
+     * this map once materialized.
+     *
+     * @var array<string, array{closure: \Closure, passContainer: bool}>
+     */
+    private array $factories = [];
 
     public function __construct()
     {
@@ -107,14 +121,20 @@ class DIContainer implements DIContainerInterface
      *
      * A class-string is registered on the underlying `ContainerBuilder` as a
      * public service definition (resolved and instantiated on first `get()`);
-     * an object is set directly, bypassing definition-based resolution
+     * a `\Closure` registered under an existing class or interface id (other
+     * than `\Closure::class`) that accepts zero required parameters or a single
+     * untyped/container-typed parameter is stored as a lazy singleton factory
+     * invoked on first `get()`; any other object (including non-factory
+     * closures) is set directly, bypassing definition-based resolution
      * entirely. Either way, this takes precedence over on-demand auto-wiring
      * via {@see resolve()} for the same identifier.
      *
      * Registering the SAME service twice is a no-op: the state does not change, so there is nothing
-     * to report. Registering a DIFFERENT one under an id already taken throws
-     * {@see ServiceRedefinitionException} instead of replacing it silently — see that class for why
-     * failing is the honest placeholder while nothing decides cardinality (ADR-0037).
+     * to report. Two distinct `\Closure` instances under the same id are treated as different
+     * services and throw {@see ServiceRedefinitionException}. Registering a DIFFERENT service under
+     * an id already taken throws {@see ServiceRedefinitionException} instead of replacing it
+     * silently — see that class for why failing is the honest placeholder while nothing decides
+     * cardinality (ADR-0037).
      *
      * Measured on a real boot before choosing this: 96 registrations, 2 duplicates, and BOTH are the
      * same instance registered twice (`HostBoot` and `Kernel` wiring the same dispatcher and the same
@@ -122,18 +142,17 @@ class DIContainer implements DIContainerInterface
      * refusal breaks nothing that works today.
      *
      * @param string        $id              Service identifier (usually FQCN)
-     * @param string|object $classOrInstance A class name to register for lazy resolution, or an already-built instance
+     * @param string|object $classOrInstance A class name, lazy factory closure, or already-built instance
      *
      * @throws ServiceRedefinitionException If `$id` already holds a DIFFERENT service.
      */
     public function registerService(string $id, string|object $classOrInstance): void
     {
-        $huella = is_string($classOrInstance)
-            ? 'the class ' . $classOrInstance
-            : 'an instance of ' . $classOrInstance::class;
+        $factory = $this->resolveFactorySpec($id, $classOrInstance);
+        $huella = $this->describeService($classOrInstance, $factory !== null);
 
         if (isset($this->registered[$id])) {
-            if ($this->registered[$id]['huella'] === $huella) {
+            if ($this->isSameRegistration($this->registered[$id], $huella, $classOrInstance)) {
                 return;   // el mismo servicio otra vez: el estado no cambia, no hay nada que decir
             }
 
@@ -146,13 +165,7 @@ class DIContainer implements DIContainerInterface
             );
         }
 
-        $this->registered[$id] = ['huella' => $huella, 'origen' => $this->callerOrigin()];
-
-        if (is_string($classOrInstance)) {
-            $this->container->register($id, $classOrInstance)->setPublic(true);
-        } else {
-            $this->container->set($id, $classOrInstance);
-        }
+        $this->storeService($id, $classOrInstance, $huella, $factory, $this->callerOrigin());
     }
 
     /**
@@ -165,25 +178,206 @@ class DIContainer implements DIContainerInterface
      *
      * Replacing something that was never registered is allowed and behaves like a first
      * registration: refusing it would turn "declare your intent" into a rule about ordering, which
-     * is a different decision and not one this repair is making.
+     * is a different decision and not one this repair is making. Replacing an existing factory or
+     * materialized singleton clears the previously cached entry before registering the replacement.
      *
      * @param string        $id              Service identifier (usually FQCN)
-     * @param string|object $classOrInstance A class name to register for lazy resolution, or an already-built instance
+     * @param string|object $classOrInstance A class name, lazy factory closure, or already-built instance
      */
     public function replaceService(string $id, string|object $classOrInstance): void
     {
-        $this->registered[$id] = [
-            'huella' => is_string($classOrInstance)
-                ? 'the class ' . $classOrInstance
-                : 'an instance of ' . $classOrInstance::class,
-            'origen' => $this->callerOrigin(),
-        ];
+        $factory = $this->resolveFactorySpec($id, $classOrInstance);
+        $huella = $this->describeService($classOrInstance, $factory !== null);
+
+        unset($this->factories[$id]);
+        if ($this->container->has($id)) {
+            $this->container->set($id, null);
+        }
+
+        $this->storeService($id, $classOrInstance, $huella, $factory, $this->callerOrigin());
+    }
+
+    /**
+     * Persists a validated registration into the tracking table and either the
+     * pending factory map or the underlying Symfony container.
+     *
+     * @param array{closure: \Closure, passContainer: bool}|null $factory
+     */
+    private function storeService(
+        string $id,
+        string|object $classOrInstance,
+        string $huella,
+        ?array $factory,
+        string $origin,
+    ): void {
+        $entry = ['huella' => $huella, 'origen' => $origin];
+        if ($classOrInstance instanceof \Closure) {
+            $entry['closure'] = \WeakReference::create($classOrInstance);
+        }
+        $this->registered[$id] = $entry;
+        unset($this->nonResolvable[$id]);
+
+        if ($factory !== null) {
+            if ($this->container->has($id)) {
+                $this->container->set($id, null);
+            }
+            $this->factories[$id] = $factory;
+
+            return;
+        }
 
         if (is_string($classOrInstance)) {
             $this->container->register($id, $classOrInstance)->setPublic(true);
         } else {
             $this->container->set($id, $classOrInstance);
         }
+    }
+
+    private function describeService(string|object $classOrInstance, bool $isFactory): string
+    {
+        if (is_string($classOrInstance)) {
+            return 'the class ' . $classOrInstance;
+        }
+
+        if ($isFactory) {
+            return 'a factory closure';
+        }
+
+        return 'an instance of ' . $classOrInstance::class;
+    }
+
+    /**
+     * @param array{huella: string, origen: string, closure?: \WeakReference<\Closure>} $existing
+     */
+    private function isSameRegistration(array $existing, string $huella, string|object $classOrInstance): bool
+    {
+        if ($classOrInstance instanceof \Closure) {
+            return ($existing['closure'] ?? null)?->get() === $classOrInstance;
+        }
+
+        if (isset($existing['closure'])) {
+            return false;
+        }
+
+        return $existing['huella'] === $huella;
+    }
+
+    /**
+     * Classifies a registration value as a lazy singleton factory when `$id`
+     * names an existing class or interface (other than `\Closure`) and the
+     * closure accepts zero required parameters or one container-compatible
+     * parameter.
+     *
+     * @return array{closure: \Closure, passContainer: bool}|null
+     */
+    private function resolveFactorySpec(string $id, string|object $classOrInstance): ?array
+    {
+        if (!$classOrInstance instanceof \Closure) {
+            return null;
+        }
+
+        if (strcasecmp(ltrim($id, '\\'), \Closure::class) === 0 || (!class_exists($id) && !interface_exists($id))) {
+            return null;
+        }
+
+        $reflection = new ReflectionFunction($classOrInstance);
+        $required = $reflection->getNumberOfRequiredParameters();
+        if ($required > 1) {
+            return null;
+        }
+
+        $params = $reflection->getParameters();
+        $acceptsContainer = $params !== [] && $this->acceptsContainerParameter($params[0]);
+
+        if ($required === 1 && !$acceptsContainer) {
+            return null;
+        }
+
+        return [
+            'closure' => $classOrInstance,
+            'passContainer' => $acceptsContainer,
+        ];
+    }
+
+    private function acceptsContainerParameter(ReflectionParameter $param): bool
+    {
+        $type = $param->getType();
+
+        if ($type === null) {
+            return true;
+        }
+
+        if ($type instanceof ReflectionNamedType) {
+            return !$type->isBuiltin() && $this->isContainerTypeName($type->getName());
+        }
+
+        if ($type instanceof ReflectionUnionType) {
+            foreach ($type->getTypes() as $member) {
+                if ($member instanceof ReflectionNamedType && !$member->isBuiltin() && $this->isContainerTypeName($member->getName())) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function isContainerTypeName(string $name): bool
+    {
+        return $name === DIContainerInterface::class
+            || $name === ContainerInterface::class
+            || $name === self::class;
+    }
+
+    private function hasRegistered(string $id): bool
+    {
+        return isset($this->factories[$id]) || $this->container->has($id);
+    }
+
+    private function assertNotResolving(string $id): void
+    {
+        if (isset($this->resolving[$id])) {
+            $chain = array_keys($this->resolving);
+            $chain[] = $id;
+
+            throw CircularDependencyException::forChain($chain);
+        }
+    }
+
+    /**
+     * Invokes a pending lazy factory closure once, verifies the returned
+     * instance satisfies `$id`, and caches it as a singleton.
+     *
+     * @throws CircularDependencyException  If the factory re-enters `$id` directly or transitively.
+     * @throws ContainerResolutionException If the factory returns a non-object or an instance not matching `$id`.
+     */
+    private function invokeFactory(string $id): object
+    {
+        $this->assertNotResolving($id);
+
+        $spec = $this->factories[$id];
+        $this->resolving[$id] = true;
+
+        try {
+            $result = $spec['passContainer']
+                ? ($spec['closure'])($this)
+                : ($spec['closure'])();
+        } finally {
+            unset($this->resolving[$id]);
+        }
+
+        if (!is_object($result) || !$result instanceof $id) {
+            $actual = get_debug_type($result);
+
+            throw new ContainerResolutionException(
+                "Factory for service \"{$id}\" must return an instance of {$id}, got {$actual}."
+            );
+        }
+
+        $this->container->set($id, $result);
+        unset($this->factories[$id]);
+
+        return $result;
     }
 
     /**
@@ -238,6 +432,11 @@ class DIContainer implements DIContainerInterface
      */
     public function get(string $id): mixed
     {
+        // Pending lazy singleton factory
+        if (isset($this->factories[$id])) {
+            return $this->invokeFactory($id);
+        }
+
         // Already registered - return directly
         if ($this->container->has($id)) {
             return $this->container->get($id);
@@ -267,8 +466,8 @@ class DIContainer implements DIContainerInterface
      */
     public function has(string $id): bool
     {
-        // Check if registered OR if it's a resolvable class
-        if ($this->container->has($id)) {
+        // Check if registered (including pending lazy factories)
+        if ($this->hasRegistered($id)) {
             return true;
         }
 
@@ -314,12 +513,7 @@ class DIContainer implements DIContainerInterface
      */
     public function resolve(string $className, bool $singleton = true): mixed
     {
-        if (isset($this->resolving[$className])) {
-            $chain = array_keys($this->resolving);
-            $chain[] = $className;
-
-            throw CircularDependencyException::forChain($chain);
-        }
+        $this->assertNotResolving($className);
 
         // Check for interfaces first (interface_exists is separate from class_exists)
         if (interface_exists($className)) {
@@ -358,52 +552,24 @@ class DIContainer implements DIContainerInterface
     /**
      * Check if a class can be auto-resolved.
      *
-     * @param string $className Class name to check
+     * @param class-string $className Class name to check
      *
      * @return bool True if resolvable
      */
     private function canResolve(string $className): bool
     {
-        // Interfaces cannot be resolved
-        if (interface_exists($className)) {
-            $this->nonResolvable[$className] = true;
-            return false;
-        }
-
-        if (!class_exists($className)) {
+        if (!$this->canResolveType($className)) {
             return false;
         }
 
         try {
-            $reflection = new ReflectionClass($className);
-
-            // Same widening as canResolveType(): abstract is only one of the ways PHP refuses `new`.
-            if (!$reflection->isInstantiable()) {
-                $this->nonResolvable[$className] = true;
-                return false;
-            }
-
-            $constructor = $reflection->getConstructor();
-
+            $constructor = (new ReflectionClass($className))->getConstructor();
             if ($constructor === null) {
                 return true;
             }
 
-            // Check if all constructor params can be resolved
             foreach ($constructor->getParameters() as $param) {
-                $type = $param->getType();
-
-                if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
-                    $typeName = $type->getName();
-
-                    // Can we resolve this dependency?
-                    if (!$this->container->has($typeName) && !$this->canResolveType($typeName)) {
-                        if (!$param->isDefaultValueAvailable() && !$param->allowsNull()) {
-                            return false;
-                        }
-                    }
-                } elseif (!$param->isDefaultValueAvailable() && !$param->allowsNull()) {
-                    // Non-class type without default
+                if (!$this->canResolveParameter($param)) {
                     return false;
                 }
             }
@@ -412,6 +578,20 @@ class DIContainer implements DIContainerInterface
         } catch (\Exception) {
             return false;
         }
+    }
+
+    private function canResolveParameter(ReflectionParameter $param): bool
+    {
+        $type = $param->getType();
+
+        if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
+            $typeName = $type->getName();
+            if ($this->hasRegistered($typeName) || $this->canResolveType($typeName)) {
+                return true;
+            }
+        }
+
+        return $param->isDefaultValueAvailable() || $param->allowsNull();
     }
 
     /**
@@ -441,7 +621,12 @@ class DIContainer implements DIContainerInterface
             // report isAbstract() === false while being impossible to construct. Asking the narrower
             // question let Closure through as "resolvable", and the fatal that followed is the bug
             // this predicate exists to prevent.
-            return $reflection->isInstantiable();
+            if (!$reflection->isInstantiable()) {
+                $this->nonResolvable[$typeName] = true;
+                return false;
+            }
+
+            return true;
         } catch (\Exception) {
             return false;
         }
@@ -465,72 +650,84 @@ class DIContainer implements DIContainerInterface
             return $reflection->newInstance();
         }
 
-        $params = $constructor->getParameters();
         $args = [];
+        $className = $reflection->getName();
 
-        foreach ($params as $param) {
-            $type = $param->getType();
-            $cause = null;
-
-            // Class/interface type hint
-            if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
-                $typeName = $type->getName();
-
-                // Try to get from container (will auto-resolve if needed)
-                if ($this->container->has($typeName)) {
-                    $args[] = $this->container->get($typeName);
-                    continue;
-                }
-
-                // Try to auto-resolve the dependency.
-                //
-                // canResolveType() rather than a bare class_exists(): it answers whether PHP would
-                // even let us `new` this, and it remembers the answer. A type like Closure passes
-                // class_exists() and cannot be constructed, which is how a parameter that had a
-                // perfectly good default still took the whole resolution down.
-                if ($this->canResolveType($typeName)) {
-                    try {
-                        $args[] = $this->resolve($typeName, true);
-                        continue;
-                    } catch (CircularDependencyException $e) {
-                        // A real cycle, not a mere "can't auto-resolve" — surface it rather
-                        // than silently falling through to default/null handling.
-                        throw $e;
-                    } catch (\Throwable $e) {
-                        // Throwable, not Exception. Instantiating an internal class throws \Error
-                        // ("Instantiation of class Closure is not allowed", "the Generator class is
-                        // reserved for internal use"), which the narrower catch let escape — so the
-                        // default/null handling written ten lines below was unreachable exactly when
-                        // it was needed. A recovery path that a too-narrow catch keeps you from
-                        // reaching is worse than no recovery path: it reads as handled.
-                        $cause = $e;
-                    }
-                }
-            }
-
-            // Try default value
-            if ($param->isDefaultValueAvailable()) {
-                $args[] = $param->getDefaultValue();
-                continue;
-            }
-
-            // Allow null
-            if ($param->allowsNull()) {
-                $args[] = null;
-                continue;
-            }
-
-            // Cannot resolve this parameter. The original failure travels as `previous` when there
-            // was one: the wrapper names the parameter that could not be filled, and the cause names
-            // what actually went wrong — neither answers the other's question.
-            throw new ContainerResolutionException(
-                "Cannot resolve parameter \${$param->getName()} " .
-                "for class {$reflection->getName()}",
-                0,
-                $cause
-            );
+        foreach ($constructor->getParameters() as $param) {
+            $args[] = $this->resolveParameter($param, $className);
         }
 
         return $reflection->newInstanceArgs($args);
+    }
+
+    /**
+     * Resolves a single constructor parameter for {@see instantiate()}.
+     *
+     * @throws CircularDependencyException  If resolving the dependency forms a cycle.
+     * @throws ContainerResolutionException If the dependency cannot be resolved or has an incompatible type.
+     */
+    private function resolveParameter(ReflectionParameter $param, string $className): mixed
+    {
+        $type = $param->getType();
+        $cause = null;
+
+        if ($type instanceof ReflectionNamedType && !$type->isBuiltin()) {
+            $typeName = $type->getName();
+
+            if ($this->hasRegistered($typeName)) {
+                return $this->resolveRegisteredDependency($typeName, $param->getName(), $className);
+            }
+
+            // canResolveType() rather than bare class_exists(): it answers whether PHP allows `new`.
+            if ($this->canResolveType($typeName)) {
+                try {
+                    return $this->resolve($typeName, true);
+                } catch (CircularDependencyException $e) {
+                    // Surface real cycles instead of falling through to default/null handling.
+                    throw $e;
+                } catch (\Throwable $e) {
+                    // Throwable, not Exception: internal classes like Generator throw \Error on new.
+                    $cause = $e;
+                }
+            }
+        }
+
+        if ($param->isDefaultValueAvailable()) {
+            return $param->getDefaultValue();
+        }
+
+        if ($param->allowsNull()) {
+            return null;
+        }
+
+        throw new ContainerResolutionException(
+            "Cannot resolve parameter \${$param->getName()} "
+            . "for class {$className}",
+            0,
+            $cause,
+        );
+    }
+
+    /**
+     * Fetches a registered dependency (invoking any pending lazy factory) and
+     * verifies it matches the expected constructor parameter type.
+     *
+     * @throws CircularDependencyException  If a lazy factory re-enters the resolution stack.
+     * @throws ContainerResolutionException If the resolved value is not an instance of `$typeName`.
+     */
+    private function resolveRegisteredDependency(string $typeName, string $paramName, string $className): object
+    {
+        $value = $this->get($typeName);
+
+        if (!is_object($value) || !$value instanceof $typeName) {
+            $actual = get_debug_type($value);
+
+            throw new ContainerResolutionException(
+                "Cannot resolve parameter \${$paramName} for class {$className}: "
+                . "expected {$typeName}, but container entry resolved to {$actual}."
+            );
+        }
+
+        return $value;
     }
 }
