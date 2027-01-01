@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/getmilpa/container/compare/v0.2.2...v0.3.0) (2027-01-01)
+
+
+### Features
+
+* **container:** support lazy factory closures in registerService() and validate resolved service types ([#29](https://github.com/getmilpa/container/issues/29)) ([88f29d5](https://github.com/getmilpa/container/commit/88f29d5ab35fe9d721c4a2c922e691118aed52b3))
+
 ## [0.2.2](https://github.com/getmilpa/container/compare/v0.2.1...v0.2.2) (2026-12-27)
 
 
